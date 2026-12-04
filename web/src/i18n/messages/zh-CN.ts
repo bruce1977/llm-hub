@@ -301,6 +301,8 @@ const zhCN = {
       actions: '操作',
     },
     bench: '测速',
+    unload: '卸载',
+    unloadTip: '从显存/内存卸载模型（keep_alive=0），仅 Ollama 上游可用',
     emptyModels: '没有匹配的模型（检查 config.yaml 的 upstreams[].models）',
     aliases: {
       title: '别名与派生模型',
@@ -387,6 +389,7 @@ const zhCN = {
     },
     source: {
       server: '服务端计时',
+      cloud: '云端端到端（含网络）',
       clientFallback: '客户端估算·回退',
       client: '客户端估算',
     },
@@ -404,6 +407,11 @@ const zhCN = {
       decode: 'Decode（生成）',
       prefill: 'Prefill（提示）',
       ttft: 'TTFT（首 token）',
+      latency: '端到端时延',
+      noteEmbed: '嵌入模型无生成过程：Decode 不适用，Prefill 为输入 token 吞吐，第三张卡为单次嵌入时延。',
+      noteRerank: '重排模型只输出少量判定 token：Decode 仅作参考，Prefill（提示吞吐）与时延更能反映真实开销。',
+      noteDecision: '决策模型（System One）走 /v1/systemone 结构化接口，不生成文本：Decode / TTFT 不适用，第三张卡为单次决策时延，Prefill 为输入 token 吞吐。',
+      noteCloud: '云端模型按端到端口径统计：数值含网络往返 RTT，无法与本地 Decode / TTFT 直接横比；Prefill 为「输入 token ÷ TTFT」的估算值（云端无服务端计时）。',
       statMeta: '±{std} · 最小 {min} · 最大 {max}',
       roundsTitle: '逐轮明细',
       roundsTag: '含预热轮',

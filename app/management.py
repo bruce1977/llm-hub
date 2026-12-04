@@ -28,6 +28,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import yaml
 from admin_auth import (
     ADMIN_COOKIE_NAME,
@@ -39,7 +40,7 @@ from admin_auth import (
 )
 from api_test import KINDS, MAX_RESPONSE_BYTES, execute, get_kind
 from auth import peer_ip
-from bench import BenchError, BenchOptions, run_bench
+from bench import BenchError, BenchOptions, infer_bench_kind, run_bench
 from bench_store import BenchStore
 from config import (
     Config,
@@ -1054,6 +1055,8 @@ class BenchJob:
     job_id: str
     upstream: str
     model: str
+    kind: str = "chat"  # chat | embed | rerank - chosen from config at start time
+    is_cloud: bool = False  # hosted upstream: numbers are end-to-end and include network RTT
     status: str = "pending"  # pending -> running -> done | failed
     progress: dict = dataclasses.field(default_factory=lambda: {"completed": 0, "total": 0, "warmup": False})
     result: dict | None = None
@@ -1113,6 +1116,7 @@ async def _run_bench_job(job: BenchJob, upstream, options: BenchOptions, store: 
         job.progress = {"completed": completed, "total": total, "warmup": is_warmup}
 
     try:
+        options.kind = job.kind
         result = await run_bench(
             base_url=upstream.base_url_stripped(),
             server_type=server_type,
@@ -1120,6 +1124,7 @@ async def _run_bench_job(job: BenchJob, upstream, options: BenchOptions, store: 
             options=options,
             headers=upstream.headers,
             on_progress=on_progress,
+            is_cloud=job.is_cloud,
         )
         job.result = result
         job.finished_at = now_ts()
@@ -1141,6 +1146,9 @@ async def _run_bench_job(job: BenchJob, upstream, options: BenchOptions, store: 
                 "decode_sd": steady["decode"]["std_dev"],
                 "prefill_tok_s": steady["prefill"]["mean"],
                 "ttft_ms": steady["ttft"]["mean_ms"],
+                "latency_ms": steady.get("latency", {}).get("mean_ms"),
+                "kind": job.kind,
+                "is_cloud": job.is_cloud,
                 "timing_source": result.get("timing_source"),
                 "prompt_tokens": max((r["prompt_tokens"] for r in result["rounds"] if not r["warmup"]), default=None),
                 "gen_tokens": gen_tokens,
@@ -1168,6 +1176,8 @@ class BenchStart(BaseModel):
     rounds: int | None = Field(default=None, ge=1, le=50)
     max_tokens: int | None = Field(default=None, ge=1, le=8192)
     think: str | None = None
+    # Optional manual override; when omitted the gateway infers the mode from config.
+    kind: str | None = Field(default=None, pattern="^(chat|embed|rerank|decision)$")
 
 
 @router.post("/bench", summary="Start a model benchmark (speed test)", tags=["management"])
@@ -1196,12 +1206,30 @@ async def bench_start(body: BenchStart, request: Request, _=Depends(require_admi
             detail=f"Too many running benchmarks (limit {MAX_CONCURRENT_BENCH_JOBS}).",
             headers={"Retry-After": "30"},
         )
+    # Pick the measurement mode. Embedding / decision models cannot serve chat requests
+    # and a generative reranker only emits a verdict token, so each needs its own protocol.
+    kind = body.kind or infer_bench_kind(
+        model,
+        embed_models=cfg.api_models.embed,
+        rerank_models=[*cfg.api_models.rerank, *cfg.rerank.models],
+        systemone_models=cfg.api_models.systemone,
+    )
+    # A hosted upstream is still measured as chat (it is an LLM), but ``is_cloud`` flips
+    # the timing口径 to end-to-end so network RTT is reported honestly rather than
+    # disguised as a local decode/TTFT figure.
+
     job_id = uuid.uuid4().hex
-    job = BenchJob(job_id=job_id, upstream=upstream.name, model=model)
+    job = BenchJob(
+        job_id=job_id,
+        upstream=upstream.name,
+        model=model,
+        kind=kind,
+        is_cloud=upstream.type == "opencode",
+    )
     _BENCH_JOBS[job_id] = job
     store: BenchStore = request.app.state.bench_store
     _spawn_bench_job(job, upstream, options, store)
-    return {"job_id": job_id, "status": "pending"}
+    return {"job_id": job_id, "status": "pending", "kind": kind, "is_cloud": job.is_cloud}
 
 
 @router.get("/bench/history", summary="Recent benchmark records for a model", tags=["management"])
@@ -1223,12 +1251,84 @@ async def bench_status(job_id: str, _=Depends(require_admin_session)):
         "job_id": job.job_id,
         "upstream": job.upstream,
         "model": job.model,
+        "kind": job.kind,
+        "is_cloud": job.is_cloud,
         "status": job.status,
         "progress": job.progress,
         "result": job.result,
         "error": job.error,
         "created_at": job.created_at,
         "finished_at": job.finished_at,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Model unload (free VRAM / RAM on an Ollama upstream)
+# --------------------------------------------------------------------------- #
+class ModelUnload(BaseModel):
+    upstream: str
+    model: str
+
+
+@router.post("/models/unload", summary="Unload a model from an Ollama upstream", tags=["management"])
+async def model_unload(body: ModelUnload, request: Request, _=Depends(require_admin_session)):
+    """Ask Ollama to release a resident model via ``keep_alive: 0``.
+
+    Ollama has no dedicated "unload" verb: the documented way is a generate/chat call with
+    ``keep_alive: 0``, which makes the model exit as soon as the (empty) request completes.
+    Only native Ollama upstreams support this; hosted/OpenAI-compatible ones have no such
+    concept and are rejected with 400. Aliases are resolved to the real upstream id first.
+    The console then reloads its model projection so the device/state badge flips to idle.
+    """
+    cfg = request.app.state.manager.config
+    upstream = next((u for u in cfg.upstreams if u.name == body.upstream), None)
+    if upstream is None:
+        raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail=f"未知上游: {body.upstream}")
+    if upstream.type != "ollama":
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail="只有 ollama 类型的上游支持卸载（云端 / OpenAI 兼容后端无驻留模型概念）",
+        )
+    model = (body.model or "").strip()
+    if not model:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="model 不能为空")
+
+    # A derived alias names a different model id; resolve to the real upstream id.
+    resolved = cfg.resolve(model)
+    real_model = resolved.target if resolved.upstream and resolved.upstream.name == upstream.name else model
+    # model_aliases renames are upstream-local; the row's `model` is already the real id,
+    # but keep this tolerant so callers may pass either the display or real name.
+    real_model = upstream.model_aliases.get(real_model, real_model)
+
+    client: httpx.AsyncClient = request.app.state.client
+    url = f"{upstream.base_url_stripped()}/api/generate"
+    try:
+        resp = await client.post(
+            url,
+            json={"model": real_model, "prompt": "", "keep_alive": 0, "stream": False},
+            headers=upstream.headers or None,
+            timeout=httpx.Timeout(30.0, connect=10.0),
+        )
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text[:300] if exc.response else str(exc)
+        raise HTTPException(
+            status_code=http_status.HTTP_502_BAD_GATEWAY,
+            detail=f"Ollama 拒绝卸载请求 (HTTP {exc.response.status_code}): {detail}",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_502_BAD_GATEWAY,
+            detail=f"无法连接上游 {upstream.name}: {exc}",
+        ) from exc
+
+    logger.info("model unloaded: %s/%s (requested=%s)", upstream.name, real_model, body.model)
+    return {
+        "ok": True,
+        "upstream": upstream.name,
+        "model": model,
+        "real_model": real_model,
+        "message": f"已从 {upstream.name} 卸载模型 {real_model}",
     }
 
 

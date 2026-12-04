@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS bench_results (
     decode_sd REAL,
     prefill_tok_s REAL,
     ttft_ms REAL,
+    latency_ms REAL,
+    kind TEXT,
+    is_cloud INTEGER,
     timing_source TEXT,
     prompt_tokens INTEGER,
     gen_tokens INTEGER,
@@ -163,6 +166,17 @@ class BenchStore:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA)
+            # Lightweight additive migration: an existing llmhub.db predates the
+            # latency/kind/cloud columns. CREATE TABLE IF NOT EXISTS is a no-op there,
+            # so add the missing columns explicitly (idempotent).
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(bench_results)").fetchall()}
+            for column, definition in (
+                ("latency_ms", "REAL"),
+                ("kind", "TEXT"),
+                ("is_cloud", "INTEGER"),
+            ):
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE bench_results ADD COLUMN {column} {definition}")
 
     def _insert_many(self, batch: list[dict[str, Any]]) -> None:
         with self._db() as conn:
@@ -172,8 +186,9 @@ class BenchStore:
                     INSERT INTO bench_results (
                         upstream, model, created_at, server, host, port, rounds, warmup,
                         max_tokens, decode_tok_s, decode_sd, prefill_tok_s, ttft_ms,
+                        latency_ms, kind, is_cloud,
                         timing_source, prompt_tokens, gen_tokens, payload
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         entry["upstream"],
@@ -189,6 +204,9 @@ class BenchStore:
                         entry.get("decode_sd"),
                         entry.get("prefill_tok_s"),
                         entry.get("ttft_ms"),
+                        entry.get("latency_ms"),
+                        entry.get("kind"),
+                        int(bool(entry.get("is_cloud"))),
                         entry.get("timing_source"),
                         entry.get("prompt_tokens"),
                         entry.get("gen_tokens"),
@@ -228,6 +246,7 @@ class BenchStore:
                 """
                 SELECT id, upstream, model, created_at, server, host, port, rounds, warmup,
                        max_tokens, decode_tok_s, decode_sd, prefill_tok_s, ttft_ms,
+                       latency_ms, kind, is_cloud,
                        timing_source, prompt_tokens, gen_tokens, payload
                 FROM bench_results
                 WHERE upstream = ? AND model = ?

@@ -306,6 +306,8 @@ const zhTW: MessageSchema = {
       actions: '操作',
     },
     bench: '測速',
+    unload: '卸載',
+    unloadTip: '從顯存/記憶體卸載模型（keep_alive=0），僅 Ollama 上游可用',
     emptyModels: '沒有符合的模型（檢查 config.yaml 的 upstreams[].models）',
     aliases: {
       title: '別名與衍生模型',
@@ -392,6 +394,7 @@ const zhTW: MessageSchema = {
     },
     source: {
       server: '伺服器端計時',
+      cloud: '雲端端到端（含網路）',
       clientFallback: '用戶端估算·回退',
       client: '用戶端估算',
     },
@@ -409,6 +412,11 @@ const zhTW: MessageSchema = {
       decode: 'Decode（生成）',
       prefill: 'Prefill（提示）',
       ttft: 'TTFT（首 token）',
+      latency: '端到端時延',
+      noteEmbed: '嵌入模型無生成過程：Decode 不適用，Prefill 為輸入 token 吞吐，第三張卡為單次嵌入時延。',
+      noteRerank: '重排模型只輸出少量判定 token：Decode 僅供參考，Prefill（提示吞吐）與時延更能反映真實開銷。',
+      noteDecision: '決策模型（System One）走 /v1/systemone 結構化介面，不產生文字：Decode / TTFT 不適用，第三張卡為單次決策時延，Prefill 為輸入 token 吞吐。',
+      noteCloud: '雲端模型按端到端口徑統計：數值含網路往返 RTT，無法與本機 Decode / TTFT 直接橫比；Prefill 為「輸入 token ÷ TTFT」的估算值（雲端無伺服器端計時）。',
       statMeta: '±{std} · 最小 {min} · 最大 {max}',
       roundsTitle: '逐輪明細',
       roundsTag: '含暖機輪',

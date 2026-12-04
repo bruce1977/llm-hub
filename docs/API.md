@@ -1201,9 +1201,10 @@ before the first key is minted) or when the internal zone runs with
 | `GET` | `/v1/management/stats/failures` | Failure stats: `by_code` / `by_upstream` / `samples` |
 | `GET` | `/v1/management/api-test/models` | Available models, defaults and masked keys per API family: `kinds` is keyed by `generate` / `chat` / `messages` / `embed_ollama` / `embed_openai` / `rerank` / `systemone` / `websearch`, each with `method` / `endpoint` / `family` / `model_required` / `free_model` / `enabled` / `source` (which config field the options came from) / `models[]` (`model` / `display` / `alias` / `derived` / `target` / `upstream` / `type` / `running` / `device` / `api_key` (masked) / `unknown`) / `default_model` / `api_key` (masked) / `api_key_env`; the top level also carries `max_response_bytes`. With `api_models` empty the lists are derived from the config; the native `/api/...` endpoints (`generate`, `embed_ollama`) list only models of `type: "ollama"` upstreams, while the `/v1/...` endpoints (`chat`, `messages`, `embed_openai`) also list `lmstudio` / `opencode` models; an explicit `api_models` list is returned as written (a closed set: blank placeholder entries ignored, `free_model=false`). All upstreams are probed in one pass, so the whole console shares a single cache, refreshed on first open and on "probe again" |
 | `POST` | `/v1/management/api-test` | Body `{"kind": "generate", "body": {...}}`; the server issues the request through the gateway's own service and returns an envelope with `status` / `ok` / `duration_ms` / `ttft_ms` / `content_type` / `stream` / `requested_model` / `model` / `upstream` / `injected` / `body` / `text` / `truncated` / `error`. A `kind` outside the allowlist, or a model-requiring family without `model` → `400` |
-| `POST` | `/v1/management/bench` | Starts a speed-test job, body `{"upstream": "...", "model": "...", "rounds"?: 4, "max_tokens"?: 500, "think"?: "auto"}`, returning `{"job_id": "...", "status": "pending"}` immediately; the job runs in the background |
-| `GET` | `/v1/management/bench/history` | The most recent **3** speed tests for that `upstream` + `model` (`?upstream=&model=`), newest first, each row with `decode_tok_s` / `decode_sd` / `prefill_tok_s` / `ttft_ms` / `timing_source` and the full `payload`. **Registered before `/bench/{job_id}`**, otherwise "history" would be read as a job id |
-| `GET` | `/v1/management/bench/{job_id}` | Polls a job: `status` is `pending` / `running` / `done` / `failed`, `progress` is `{completed, total, warmup}`; on success `result` carries the per-round detail and the `steady` summary, on failure `error` explains why |
+| `POST` | `/v1/management/bench` | Starts a speed-test job, body `{"upstream": "...", "model": "...", "rounds"?: 4, "max_tokens"?: 500, "think"?: "auto", "kind"?: "chat"\|"embed"\|"rerank"\|"decision"}`, returning `{"job_id": "...", "status": "pending", "kind": "...", "is_cloud": false}` immediately; the job runs in the background. When `kind` is omitted it is inferred from `api_models.embed` / `api_models.systemone` / `rerank.models` and the model name (systemone wins): embedding models via `/api/embed` (input throughput), rerankers via short generation, decision models (`tev1` / `nimble`) via `/v1/systemone`, and `opencode` hosted upstreams end-to-end (network included) |
+| `GET` | `/v1/management/bench/history` | The most recent **3** speed tests for that `upstream` + `model` (`?upstream=&model=`), newest first, each row with `decode_tok_s` / `decode_sd` / `prefill_tok_s` / `ttft_ms` / `latency_ms` / `kind` / `is_cloud` / `timing_source` and the full `payload`. **Registered before `/bench/{job_id}`**, otherwise "history" would be read as a job id |
+| `GET` | `/v1/management/bench/{job_id}` | Polls a job: `status` is `pending` / `running` / `done` / `failed`, `progress` is `{completed, total, warmup}`, plus `kind` / `is_cloud`; on success `result` carries the per-round detail and the `steady` summary (`decode` / `prefill` / `ttft` / `latency`), on failure `error` explains why |
+| `POST` | `/v1/management/models/unload` | Ask Ollama to release a resident model via `keep_alive: 0`, body `{"upstream": "...", "model": "..."}`, returns `{ok, upstream, model, real_model, message}`. Aliases resolve to the real upstream id; **only `type: "ollama"` upstreams** are supported (hosted / OpenAI-compatible backends have no resident model → `400`), unknown upstream → `404`. The console reloads the model projection on success |
 | `GET` | `/v1/management/api-keys` | Caller API key list (**session cookie only**): `{items: [{id, masked, label, source, created_at}], total}`, where `source` is `console` (minted in the console) or `file` (a legacy label on rows seeded from the environment by an earlier release; nothing writes it any more). Masks only — neither plaintext nor hashes |
 | `POST` | `/v1/management/api-keys` | Mints a new key (**session cookie only**): body `{"label": "..."}`, `label` required (empty → `400`, longer than 100 characters → `422`), `201` returns `{item, secret}`. **This response is the only time the plaintext ever leaves the server**; no endpoint can return it again |
 | `DELETE` | `/v1/management/api-keys/{id}` | Revokes a key (**session cookie only**): `200` returns `{"deleted": id}`, an unknown `id` → `404`. The in-memory verification set reloads immediately, so the very next request fails |
@@ -1357,13 +1358,38 @@ The methodology matches `bench_llm.mjs`, in pure Python with no Node dependency:
 
 - **Warm-up**: one round by default, excluded from the stats; then 4 measured rounds, reported as mean /
   standard deviation / min / max / coefficient of variation.
-- **TTFT**: wall-clock time until the first token (milliseconds). Note that a non-streaming Ollama request
-  never exposes that moment, so the test **always streams**.
+- **Measurement mode (`kind`)**: omitted means inferred from `api_models.embed` / `api_models.systemone` /
+  `api_models.rerank` / `rerank.models` declarations and the model name (systemone declarations win). An
+  explicit `kind` in the request body overrides the inference.
+  - `chat` (generative): `/api/chat` (Ollama) or `/v1/chat/completions` (OpenAI-compatible); metrics are
+    Decode / Prefill / TTFT.
+  - `embed` (e.g. `bge-m3`): `/api/embed` or `/v1/embeddings`; **no generation**, so Decode is 0 and TTFT is
+    null — the useful figures are input-token throughput (`prefill`) and `latency` (per-request time).
+  - `rerank` (e.g. `qwen3-reranker:4b`): short generation (Ollama `/api/generate` `raw` + `logprobs`,
+    `num_predict` fixed at 4; `max_tokens` 4 on OpenAI-compatible); Decode is informational, Prefill and
+    latency reflect the real cost.
+  - `decision` (e.g. `tev1:latest` / `nimble:latest`): the structured `POST /v1/systemone` API with a
+    `state.message` prompt and one minimal `questions` entry. These models report
+    `capabilities: ['decision']` and **reject both `/api/chat` and `/api/generate` with HTTP 400
+    "does not support chat/generate"**, so the normal chat path cannot measure them. There is no text
+    stream: Decode is 0 and TTFT is null; the figures are input-token throughput (from
+    `usage.input_tokens`, into `prefill`) and end-to-end `latency` (per-decision time), with
+    `timing_source: client`.
+- **TTFT**: wall-clock time until the first token (milliseconds). **Every backend is streamed** to capture
+  this timestamp; hosted `opencode` returns `usage` in the final SSE frame (requested via
+  `stream_options.include_usage`), so TTFT is measurable there too — but it **includes network RTT** and is
+  not directly comparable with local TTFT. If a provider omits `usage`, that round automatically falls back
+  to a non-streaming re-measure so token counts stay exact.
 - **Decode (tok/s)**: prefers the server-reported `eval_duration` (Ollama `/api/chat`) or `usage` +
   `timings.predicted_ms` (OpenAI-compatible), falling back to the client's wall clock; the basis is recorded in
-  `timing_source`: `server` / `client` / `client*` (streamed but without server timings).
+  `timing_source`: `server` / `client` / `client*` (streamed but without server timings). **Hosted upstreams**
+  always use `client-cloud` (end-to-end, network RTT included — not directly comparable with local Decode).
 - **Prefill (tok/s)**: `prompt_eval_duration` / `prompt_ms` → prompt tokens per second, falling back the same
-  way.
+  way; with TTFT available, `prompt_tokens / TTFT`. **Hosted backends expose no server timings** (no
+  `timings` object), so prefill is estimated as `prompt_tokens / TTFT` — an end-to-end approximation whose
+  TTFT includes network RTT, rather than pure server prefill throughput. It is no longer always 0.
+- **Latency (ms)**: end-to-end wall-clock time; `steady.latency` is always computed and the console shows it
+  instead of TTFT for cloud / embed / rerank / decision runs.
 - **Thinking models**: when the model name matches patterns such as `qwen3` / `deepseek-r1` / `reasoning`, the
   test adds `think: false` (Ollama) or a minimal reasoning budget so a chain of thought does not drag decode
   down; the `think` parameter overrides this explicitly (`auto` / `true` / `false`).
@@ -1379,8 +1405,8 @@ Results land in the `bench_results` table of `llmhub.db` (same file as `requests
 |------|------|
 | Identity | `id`, `upstream`, `model`, `created_at` (when the job finished) |
 | Target | `server` (`ollama` / `lm`), `host`, `port` |
-| Parameters | `rounds`, `warmup`, `max_tokens` |
-| Metrics | `decode_tok_s` (mean), `decode_sd`, `prefill_tok_s`, `ttft_ms`, `timing_source`, `prompt_tokens`, `gen_tokens` |
+| Parameters | `rounds`, `warmup`, `max_tokens`, `kind`, `is_cloud` |
+| Metrics | `decode_tok_s` (mean), `decode_sd`, `prefill_tok_s`, `ttft_ms`, `latency_ms`, `timing_source`, `prompt_tokens`, `gen_tokens` |
 | Detail | `payload` (full JSON: per-round data + `steady` summary + `config`) |
 
 Only the newest **3** rows are kept per `(upstream, model)`: after each insert, rows from the 4th on are

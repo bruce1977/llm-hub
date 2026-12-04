@@ -18,6 +18,7 @@ import type {
   DistributionKey,
   Failures,
   ModelsLlm,
+  ModelUnloadResult,
   ModelsRerank,
   ModelsSystemOne,
   Overview,
@@ -93,6 +94,11 @@ export const api = {
     http.get<BenchJob>(`/bench/${encodeURIComponent(jobId)}`),
   benchHistory: (upstream: string, model: string): Promise<AxiosResponse<BenchHistory>> =>
     http.get<BenchHistory>('/bench/history', { params: { upstream, model } }),
+
+  // Unload a resident model from an Ollama upstream (keep_alive: 0). Only available for
+  // native ollama upstreams; the console reloads the model projection after a success.
+  modelUnload: (upstream: string, model: string): Promise<AxiosResponse<ModelUnloadResult>> =>
+    http.post<ModelUnloadResult>('/models/unload', { upstream, model }),
 
   // Interactive API testers (the API 用法 tabs). apiTestModels reports, per endpoint kind, the
   // models that answer it, the preselected default and the masked credentials; apiTestRun

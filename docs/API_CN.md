@@ -1113,9 +1113,10 @@ curl -b cookie.txt http://localhost:8888/v1/management/overview
 | `GET` | `/v1/management/stats/failures` | 失败统计：`by_code` / `by_upstream` / `samples` |
 | `GET` | `/v1/management/api-test/models` | 每个 API 家族的可用模型、默认值与掩码密钥：`kinds` 以 `generate` / `chat` / `messages` / `embed_ollama` / `embed_openai` / `rerank` / `systemone` / `websearch` 为键，每键含 `method` / `endpoint` / `family` / `model_required` / `free_model` / `enabled` / `source`（选项来自哪个配置项）/ `models[]`（`model` / `display` / `alias` / `derived` / `target` / `upstream` / `type` / `running` / `device` / `api_key`（掩码）/ `unknown`）/ `default_model` / `api_key`（掩码）/ `api_key_env`；顶层另有 `max_response_bytes`。`api_models` 为空时按配置推导；`/api/...` 原生端点（`generate`、`embed_ollama`）只列 `type: "ollama"` 上游的模型，`/v1/...` 端点（`chat`、`messages`、`embed_openai`）也列 `lmstudio` / `opencode` 的模型；显式 `api_models` 列表按原样返回（封闭集合，忽略 `- ''` 之类的空白占位符，且 `free_model=false`）。一次探测所有上游，所以前端整站共用一份缓存，只在首次打开与点击「重新探测」时取 |
 | `POST` | `/v1/management/api-test` | Body `{"kind": "generate", "body": {...}}`；服务端用网关自己的服务发出这一笔请求，返回信封 `status` / `ok` / `duration_ms` / `ttft_ms` / `content_type` / `stream` / `requested_model` / `model` / `upstream` / `injected` / `body` / `text` / `truncated` / `error`。`kind` 不在白名单、或需要模型的家族没给 `model` → `400` |
-| `POST` | `/v1/management/bench` | 启动一次模型测速任务，Body `{"upstream": "...", "model": "...", "rounds"?: 4, "max_tokens"?: 500, "think"?: "auto"}`，立即返回 `{"job_id": "...", "status": "pending"}`；任务在后台跑 |
-| `GET` | `/v1/management/bench/history` | 该 `upstream` + `model` 最近的 **3** 份测速记录（`?upstream=&model=`），按时间倒序，每行含 `decode_tok_s` / `decode_sd` / `prefill_tok_s` / `ttft_ms` / `timing_source` 与完整 `payload`。**注册顺序在 `/bench/{job_id}` 之前**，否则 "history" 会被当成 job_id |
-| `GET` | `/v1/management/bench/{job_id}` | 轮询任务状态：`status` 为 `pending` / `running` / `done` / `failed`，`progress` 为 `{completed, total, warmup}`，完成时 `result` 含各轮明细与 `steady` 汇总，失败时 `error` 给出原因 |
+| `POST` | `/v1/management/bench` | 启动一次模型测速任务，Body `{"upstream": "...", "model": "...", "rounds"?: 4, "max_tokens"?: 500, "think"?: "auto", "kind"?: "chat"\|"embed"\|"rerank"\|"decision"}`，立即返回 `{"job_id": "...", "status": "pending", "kind": "...", "is_cloud": false}`；任务在后台跑。`kind` 省略时按 `api_models.embed` / `api_models.systemone` / `rerank.models` 与模型名自动推断（systemone 优先）：嵌入模型走 `/api/embed` 测输入吞吐，重排模型走短生成，决策模型（`tev1` / `nimble`）走 `/v1/systemone`，`opencode` 云端上游按端到端口径测 |
+| `GET` | `/v1/management/bench/history` | 该 `upstream` + `model` 最近的 **3** 份测速记录（`?upstream=&model=`），按时间倒序，每行含 `decode_tok_s` / `decode_sd` / `prefill_tok_s` / `ttft_ms` / `latency_ms` / `kind` / `is_cloud` / `timing_source` 与完整 `payload`。**注册顺序在 `/bench/{job_id}` 之前**，否则 "history" 会被当成 job_id |
+| `GET` | `/v1/management/bench/{job_id}` | 轮询任务状态：`status` 为 `pending` / `running` / `done` / `failed`，`progress` 为 `{completed, total, warmup}`，另含 `kind` / `is_cloud`；完成时 `result` 含各轮明细与 `steady` 汇总（`decode` / `prefill` / `ttft` / `latency`），失败时 `error` 给出原因 |
+| `POST` | `/v1/management/models/unload` | 让 Ollama 用 `keep_alive: 0` 释放驻留模型，Body `{"upstream": "...", "model": "..."}`，返回 `{ok, upstream, model, real_model, message}`。别名会解析到真实上游 id；**仅 `type: "ollama"` 上游可用**（云端 / OpenAI 兼容后端无驻留概念 → `400`），未知上游 `404`。成功后控制台会重载模型投影以刷新运行态 |
 | `GET` | `/v1/management/api-keys` | 调用方 API Key 列表（**仅会话 Cookie**）：`{items: [{id, masked, label, source, created_at}], total}`，`source` 为 `console`（在管理台签发）或 `file`（更早版本从环境变量播种时留下的历史标记，现在不再写入）。只回掩码，既没有明文也没有 hash |
 | `POST` | `/v1/management/api-keys` | 签发一把新 Key（**仅会话 Cookie**）：Body `{"label": "..."}`，`label` 必填（空 → `400`，超过 100 字符 → `422`），`201` 返回 `{item, secret}`。**这个响应是明文一生中唯一一次离开服务器**，之后任何接口都拿不回来 |
 | `DELETE` | `/v1/management/api-keys/{id}` | 吊销（**仅会话 Cookie**）：`200` 返回 `{"deleted": id}`，`id` 不存在 → `404`。内存校验集合随即重载，下一笔请求就用不了了 |
@@ -1241,9 +1242,15 @@ Key 是 `llmhub.db` 中 `api_keys` 表的一行（不再是文件里的一行文
 口径与 `D:/apps/ollama/bench_llm.mjs` 一致，纯 Python 实现，不依赖 Node：
 
 - **预热**：默认 1 轮不计入统计；正式 4 轮，取均值 / 标准差 / 最小 / 最大 / 变异系数。
-- **TTFT**：首 token 到达的墙钟时间（毫秒）。注意 Ollama 的非流式请求拿不到首 token 时刻，所以测速**始终走流式**。
-- **Decode（tok/s）**：优先用服务端回报的 `eval_duration`（Ollama `/api/chat`）或 `usage` + `timings.predicted_ms`（OpenAI 兼容），缺失时回落客户端墙钟；口径写在 `timing_source`：`server` / `client` / `client*`（流式但不带服务端计时）。
-- **Prefill（tok/s）**：`prompt_eval_duration` / `prompt_ms` → 提示 token 数 / 秒，同样回落客户端。
+- **测量模式（`kind`）**：省略时按 `api_models.embed` / `api_models.systemone` / `api_models.rerank` / `rerank.models` 的声明与模型名推断（systemone 声明优先）。也可在请求体手动传 `kind` 覆盖。
+  - `chat`（生成模型）：`/api/chat`（Ollama）或 `/v1/chat/completions`（OpenAI 兼容），指标为 Decode / Prefill / TTFT。
+  - `embed`（嵌入模型，如 `bge-m3`）：`/api/embed` 或 `/v1/embeddings`，**无生成过程**，Decode 为 0、TTFT 为空，核心指标是输入 token 吞吐（落在 `prefill`）与 `latency`（单次嵌入时延）。
+  - `rerank`（重排模型，如 `qwen3-reranker:4b`）：短生成（Ollama `/api/generate` `raw` + `logprobs`，`num_predict` 固定为 4；OpenAI 兼容端 `max_tokens` 4），Decode 仅作参考，Prefill 与时延更能反映开销。
+  - `decision`（决策模型，如 `tev1:latest` / `nimble:latest`）：走 `POST /v1/systemone` 结构化决策接口，携带 `state.message` 与一个最小 `questions`。这类模型 `capabilities` 为 `['decision']`，**`/api/chat` 和 `/api/generate` 都会返回 400 "does not support chat/generate"**，无法用常规 Chat 方式测速。无文本生成流，Decode 为 0、TTFT 为空，指标是输入 token 吞吐（来自 `usage.input_tokens`，落在 `prefill`）与端到端 `latency`（单次决策时延），`timing_source` 为 `client`。
+- **TTFT**：首 token 到达的墙钟时间（毫秒）。**所有后端一律走流式**以获得该时间戳；云端 `opencode` 在最后一帧 SSE 回传 `usage`（请求带 `stream_options.include_usage`），所以 TTFT 同样可测，但**包含网络往返 RTT**，不能与本地 TTFT 直接横比。若某云端不回传 usage，该轮自动回退为非流式重测以保证 token 数准确。
+- **Decode（tok/s）**：优先用服务端回报的 `eval_duration`（Ollama `/api/chat`）或 `usage` + `timings.predicted_ms`（OpenAI 兼容），缺失时回落客户端墙钟；口径写在 `timing_source`：`server` / `client` / `client*`（流式但不带服务端计时）。**云端上游**始终用 `client-cloud`（端到端，含网络往返 RTT，不与本地 Decode 直接横比）。
+- **Prefill（tok/s）**：`prompt_eval_duration` / `prompt_ms` → 提示 token 数 / 秒，同样回落客户端；有 TTFT 时用 `prompt_tokens / TTFT`。**云端没有服务端计时**（不返回 `timings`），所以用 `prompt_tokens / TTFT` 估算——TTFT 含网络 RTT，因此这是端到端近似值而非纯服务端 prefill 吞吐，不再恒为 0。
+- **Latency（ms）**：端到端墙钟时延，`steady.latency` 始终计算；云端 / 嵌入 / 重排 / 决策模型控制台用它替代 TTFT 展示。
 - **思考模型**：模型名命中 `qwen3` / `deepseek-r1` / `reasoning` 等模式时自动加 `think: false`（Ollama）或最小推理预算，避免思考链把 decode 拉低；`think` 参数可显式覆盖（`auto` / `true` / `false`）。
 - **模型名对齐**：先请求上游的模型列表做 preflight，按「精确 → 归一化（去 `:latest`）→ 子串」顺序解析；找不到直接报错，不会静默测到别的模型。
 - **代理**：内部 `httpx.AsyncClient` 使用 `trust_env=False`，与网关主客户端一致——本机若导出 `HTTP_PROXY`，否则打上游的请求会被绕到代理上（表现为 `502`）。
@@ -1254,8 +1261,8 @@ Key 是 `llmhub.db` 中 `api_keys` 表的一行（不再是文件里的一行文
 |------|------|
 | 标识 | `id`、`upstream`、`model`、`created_at`（任务完成时刻） |
 | 目标 | `server`（`ollama` / `lm`）、`host`、`port` |
-| 参数 | `rounds`、`warmup`、`max_tokens` |
-| 指标 | `decode_tok_s`（均值）、`decode_sd`、`prefill_tok_s`、`ttft_ms`、`timing_source`、`prompt_tokens`、`gen_tokens` |
+| 参数 | `rounds`、`warmup`、`max_tokens`、`kind`、`is_cloud` |
+| 指标 | `decode_tok_s`（均值）、`decode_sd`、`prefill_tok_s`、`ttft_ms`、`latency_ms`、`timing_source`、`prompt_tokens`、`gen_tokens` |
 | 明细 | `payload`（完整 JSON：逐轮数据 + `steady` 汇总 + `config`） |
 
 每个 `(upstream, model)` **只保留最新 3 份**：写入后按 `created_at DESC, id DESC` 删除第 4 份及更早的记录。

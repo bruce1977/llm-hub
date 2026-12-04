@@ -1339,6 +1339,38 @@ def run() -> int:
         r = client.get("/v1/management/bench/history", params={"upstream": "mock-ollama", "model": "qwen3:8b"})
         check("bench history echoes the requested key", r.json().get("model") == "qwen3:8b", r.text[:160])
 
+        # --- bench mode inference / cloud flag surfaced on the job ---
+        r = client.post(
+            "/v1/management/bench",
+            json={"upstream": "mock-ollama", "model": "qwen3-reranker:4b", "rounds": 2, "max_tokens": 8},
+        )
+        check("bench start reports inferred kind", r.status_code == 200 and r.json().get("kind") == "rerank", r.text[:160])
+        check("local upstream is not cloud", r.json().get("is_cloud") is False, r.text[:160])
+        # Manual decision override must pass the request-model regex (decision models are
+        # served by /v1/systemone and reject the chat endpoint).
+        r = client.post(
+            "/v1/management/bench",
+            json={"upstream": "mock-ollama", "model": "tev1:latest", "rounds": 2, "kind": "decision"},
+        )
+        check("bench start accepts decision kind", r.status_code == 200 and r.json().get("kind") == "decision", r.text[:160])
+
+        # --- model unload (keep_alive: 0) ---
+        print("[10c] model unload")
+        r = client.post("/v1/management/models/unload", json={"upstream": "nope", "model": "qwen3:8b"})
+        check("unload: unknown upstream -> 404", r.status_code == 404, f"got {r.status_code}")
+        r = client.post("/v1/management/models/unload", json={"upstream": "mock-ollama", "model": "   "})
+        check("unload: blank model -> 400", r.status_code == 400, f"got {r.status_code}")
+        r = client.post("/v1/management/models/unload", json={"upstream": "mock-ollama", "model": "qwen3:8b"})
+        check("unload: ollama upstream -> 200 ok", r.status_code == 200 and r.json().get("ok") is True, r.text[:200])
+        # The mock records the exact body: keep_alive must be 0 so Ollama actually evicts.
+        unload_calls = [
+            e["body"] for e in MOCK_STORE
+            if e.get("method") == "POST" and e.get("path", "").endswith("/api/generate")
+            and e.get("body", {}).get("keep_alive") == 0
+        ]
+        check("unload: sends keep_alive=0 to Ollama", len(unload_calls) >= 1, str(unload_calls[:1]))
+        check("unload: uses an empty prompt", all(not e.get("prompt") for e in unload_calls), str(unload_calls[:1]))
+
         # ----------------------------------------------- interactive API testers ---
         print("[10] api-test context and live execution")
         # A separate client: the shared one still holds the session cookie from the login tests.

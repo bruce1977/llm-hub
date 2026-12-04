@@ -1,0 +1,1 @@
+import{W as e}from"./index-BnL4-DMC.js";var t=e({version:null});export{t};

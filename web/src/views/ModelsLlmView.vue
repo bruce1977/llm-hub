@@ -78,6 +78,7 @@ function stateText(m: LlmModel): string {
 
 function sourceText(source: string | null | undefined): string {
   if (source === 'server') return t('modelsLlm.source.server')
+  if (source === 'client-cloud') return t('modelsLlm.source.cloud')
   if (source === 'client*') return t('modelsLlm.source.clientFallback')
   if (source === 'client') return t('modelsLlm.source.client')
   return source || '—'
@@ -85,8 +86,22 @@ function sourceText(source: string | null | undefined): string {
 
 function sourceClass(source: string | null | undefined): string {
   if (source === 'server') return 'ok'
+  if (source === 'client-cloud') return 'ok'
   if (source === 'client*') return 'err'
   return 'idle'
+}
+
+/** Short label describing what the three cards mean for this measurement mode. */
+function metricNote(result: { config: { kind?: string; is_cloud?: boolean } }): string {
+  if (result.config.kind === 'embed') return t('modelsLlm.benchModal.noteEmbed')
+  if (result.config.kind === 'rerank') return t('modelsLlm.benchModal.noteRerank')
+  if (result.config.kind === 'decision') return t('modelsLlm.benchModal.noteDecision')
+  if (result.config.is_cloud) return t('modelsLlm.benchModal.noteCloud')
+  return ''
+}
+
+function isNonTokenMode(result: { config: { kind?: string } }): boolean {
+  return result.config.kind === 'embed' || result.config.kind === 'rerank' || result.config.kind === 'decision'
 }
 
 // --------------------------------------------------------------------------- //
@@ -116,6 +131,23 @@ async function pollBench() {
     bench.value.job = res.data
     if (res.data.status === 'done' || res.data.status === 'failed') {
       clearBenchTimer()
+      if (res.data.status === 'done') {
+        // A finished run does two things the page must reflect without a manual refresh:
+        // it appends a history row, and it leaves the model resident on the upstream
+        // (so the device/state badge changes). Drop the cached hover records for this
+        // pair, re-read them if the popover is showing right now, and reload the whole
+        // model projection so the running/VRAM columns update too.
+        const key = `${bench.value.upstream}/${bench.value.model}`
+        delete tip.value.cache[key]
+        if (
+          tip.value.show &&
+          tip.value.upstream === bench.value.upstream &&
+          tip.value.model === bench.value.model
+        ) {
+          void refreshTipRecords(bench.value.upstream, bench.value.model, key)
+        }
+        void load()
+      }
     }
   } catch (error) {
     clearBenchTimer()
@@ -159,6 +191,28 @@ function closeBench() {
   clearBenchTimer()
   bench.value.open = false
 }
+
+// --------------------------------------------------------------------------- //
+// Unload: free VRAM/RAM by asking Ollama to release a resident model. Only native
+// ollama upstreams support it; a success reloads the projection so the badge flips.
+// --------------------------------------------------------------------------- //
+const unloading = ref<string>('') // `${upstream}/${model}` currently unloading
+
+async function unloadModel(m: LlmModel) {
+  const key = `${m.upstream}/${realModel(m)}`
+  if (unloading.value) return
+  unloading.value = key
+  try {
+    await api.modelUnload(m.upstream, realModel(m))
+    await load()
+  } catch (error) {
+    if (statusOf(error) !== 401) unloadError.value = errorDetail(error)
+  } finally {
+    unloading.value = ''
+  }
+}
+
+const unloadError = ref('')
 
 // --------------------------------------------------------------------------- //
 // Hover popover: fetch the latest 3 speed records for a (upstream, model) and float
@@ -205,25 +259,30 @@ function showTip(m: LlmModel, ev: MouseEvent) {
     tip.value.records = cached
     return
   }
+  return refreshTipRecords(m.upstream, model, key)
+}
+
+/** Fetch speed history straight from the API (ignoring the cache) and paint it if the
+ *  popover still shows this pair. Used by showTip on a cache miss and by pollBench after
+ *  a run completes to invalidate the just-refreshed row. */
+async function refreshTipRecords(upstream: string, model: string, key: string) {
   tip.value.loading = true
   tip.value.error = ''
   tip.value.records = []
-  api
-    .benchHistory(m.upstream, model)
-    .then((res) => {
-      const recs = res.data.records || []
-      tip.value.cache[key] = recs
-      if (tip.value.upstream === m.upstream && tip.value.model === model) {
-        tip.value.records = recs
-        tip.value.loading = false
-      }
-    })
-    .catch((error) => {
-      if (tip.value.upstream === m.upstream && tip.value.model === model) {
-        tip.value.loading = false
-        tip.value.error = statusOf(error) === 401 ? '' : errorDetail(error)
-      }
-    })
+  try {
+    const res = await api.benchHistory(upstream, model)
+    const recs = res.data.records || []
+    tip.value.cache[key] = recs
+    if (tip.value.upstream === upstream && tip.value.model === model) {
+      tip.value.records = recs
+      tip.value.loading = false
+    }
+  } catch (error) {
+    if (tip.value.upstream === upstream && tip.value.model === model) {
+      tip.value.loading = false
+      tip.value.error = statusOf(error) === 401 ? '' : errorDetail(error)
+    }
+  }
 }
 
 function onRowLeave() {
@@ -463,6 +522,7 @@ onMounted(() => {
 
   <div v-if="loadError" class="warn-strip">⚠ {{ loadError }}</div>
   <div v-if="contextError" class="warn-strip">⚠ {{ contextError }}</div>
+  <div v-if="unloadError" class="warn-strip" @click="unloadError = ''">⚠ {{ unloadError }} ✕</div>
 
   <div class="tabs" role="tablist">
     <button
@@ -552,7 +612,18 @@ onMounted(() => {
                 <span class="badge" :class="m.running ? 'ok' : 'idle'">● {{ stateText(m) }}</span>
               </td>
               <td>
-                <button class="bench-btn" :disabled="bench.open" @click="startBench(m)">{{ t('modelsLlm.bench') }}</button>
+                <div class="row-actions">
+                  <button class="bench-btn" :disabled="bench.open" @click="startBench(m)">{{ t('modelsLlm.bench') }}</button>
+                  <button
+                    v-if="m.type === 'ollama' && m.running"
+                    class="unload-btn"
+                    :disabled="!!unloading || bench.open"
+                    :title="t('modelsLlm.unloadTip')"
+                    @click="unloadModel(m)"
+                  >
+                    {{ unloading === `${m.upstream}/${realModel(m)}` ? '…' : t('modelsLlm.unload') }}
+                  </button>
+                </div>
               </td>
             </tr>
             <tr v-if="!models.length">
@@ -721,6 +792,10 @@ onMounted(() => {
             {{ sourceText(bench.job.result.timing_source) }}
           </div>
 
+          <div v-if="metricNote(bench.job.result)" class="bench-note">
+            {{ metricNote(bench.job.result) }}
+          </div>
+
           <div class="stat-grid">
             <div class="stat-card">
               <div class="stat-label">{{ t('modelsLlm.benchModal.decode') }}</div>
@@ -751,18 +826,34 @@ onMounted(() => {
               </div>
             </div>
             <div class="stat-card">
-              <div class="stat-label">{{ t('modelsLlm.benchModal.ttft') }}</div>
-              <div class="stat-value">{{ fmtInt(Math.round(bench.job.result.steady.ttft.mean_ms)) }}</div>
-              <div class="stat-unit">ms</div>
-              <div class="stat-meta">
-                {{
-                  t('modelsLlm.benchModal.statMeta', {
-                    std: fmtInt(Math.round(bench.job.result.steady.ttft.std_dev)),
-                    min: fmtInt(Math.round(bench.job.result.steady.ttft.min)),
-                    max: fmtInt(Math.round(bench.job.result.steady.ttft.max)),
-                  })
-                }}
-              </div>
+              <template v-if="isNonTokenMode(bench.job.result) || bench.job.result.config.is_cloud">
+                <div class="stat-label">{{ t('modelsLlm.benchModal.latency') }}</div>
+                <div class="stat-value">{{ fmtInt(Math.round(bench.job.result.steady.latency?.mean_ms || 0)) }}</div>
+                <div class="stat-unit">ms</div>
+                <div class="stat-meta">
+                  {{
+                    t('modelsLlm.benchModal.statMeta', {
+                      std: fmtInt(Math.round(bench.job.result.steady.latency?.std_dev || 0)),
+                      min: fmtInt(Math.round(bench.job.result.steady.latency?.min || 0)),
+                      max: fmtInt(Math.round(bench.job.result.steady.latency?.max || 0)),
+                    })
+                  }}
+                </div>
+              </template>
+              <template v-else>
+                <div class="stat-label">{{ t('modelsLlm.benchModal.ttft') }}</div>
+                <div class="stat-value">{{ fmtInt(Math.round(bench.job.result.steady.ttft.mean_ms)) }}</div>
+                <div class="stat-unit">ms</div>
+                <div class="stat-meta">
+                  {{
+                    t('modelsLlm.benchModal.statMeta', {
+                      std: fmtInt(Math.round(bench.job.result.steady.ttft.std_dev)),
+                      min: fmtInt(Math.round(bench.job.result.steady.ttft.min)),
+                      max: fmtInt(Math.round(bench.job.result.steady.ttft.max)),
+                    })
+                  }}
+                </div>
+              </template>
             </div>
           </div>
 
@@ -825,7 +916,10 @@ onMounted(() => {
         <div class="tip-row">
           <span>Prefill</span><b>{{ fmtInt(Math.round(rec.prefill_tok_s || 0)) }} tok/s</b>
         </div>
-        <div class="tip-row">
+        <div class="tip-row" v-if="rec.kind === 'embed' || rec.kind === 'rerank' || rec.kind === 'decision' || rec.is_cloud">
+          <span>{{ t('modelsLlm.benchModal.latency') }}</span><b>{{ fmtInt(Math.round(rec.latency_ms || 0)) }} ms</b>
+        </div>
+        <div class="tip-row" v-else>
           <span>TTFT</span><b>{{ rec.ttft_ms === null ? '—' : fmtInt(Math.round(rec.ttft_ms)) }} ms</b>
         </div>
       </div>
@@ -877,7 +971,35 @@ onMounted(() => {
   width: 96px;
 }
 .tbl-models .c-op {
-  width: 84px;
+  width: 124px;
+}
+
+.row-actions {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+
+.unload-btn {
+  background: transparent;
+  color: var(--text-dim);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.unload-btn:hover:not(:disabled) {
+  color: var(--red);
+  border-color: var(--red);
+}
+
+.unload-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .tbl-models th,
@@ -991,6 +1113,18 @@ onMounted(() => {
   border-radius: 8px;
   padding: 10px 12px;
   font-size: 13px;
+}
+
+.bench-note {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.6;
 }
 
 .stat-grid {

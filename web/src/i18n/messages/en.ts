@@ -300,6 +300,8 @@ const en: MessageSchema = {
       actions: 'Actions',
     },
     bench: 'Bench',
+    unload: 'Unload',
+    unloadTip: 'Free the model from VRAM/RAM (keep_alive=0); Ollama upstreams only',
     emptyModels: 'No matching models (check upstreams[].models in config.yaml)',
     aliases: {
       title: 'Aliases & derived models',
@@ -386,6 +388,7 @@ const en: MessageSchema = {
     },
     source: {
       server: 'Server timing',
+      cloud: 'Cloud end-to-end (incl. network)',
       clientFallback: 'Client estimate · fallback',
       client: 'Client estimate',
     },
@@ -403,6 +406,11 @@ const en: MessageSchema = {
       decode: 'Decode (generation)',
       prefill: 'Prefill (prompt)',
       ttft: 'TTFT (first token)',
+      latency: 'End-to-end latency',
+      noteEmbed: 'Embedding models have no generation: Decode is N/A, Prefill is input-token throughput, and the third card is per-request embedding latency.',
+      noteRerank: 'Rerankers emit only a few verdict tokens: Decode is informational; Prefill (prompt throughput) and latency reflect the real cost.',
+      noteDecision: 'Decision models (System One) use the structured /v1/systemone API and generate no text: Decode / TTFT do not apply; the third card is per-decision latency and Prefill is input-token throughput.',
+      noteCloud: 'Hosted models use end-to-end timing: figures include network RTT and are not directly comparable with local Decode / TTFT. Prefill is estimated as input tokens ÷ TTFT (no server timings available).',
       statMeta: '±{std} · min {min} · max {max}',
       roundsTitle: 'Per-round details',
       roundsTag: 'includes warm-up',

@@ -350,6 +350,7 @@ export interface BenchStats {
 
 export interface BenchRound {
   total_elapsed_s: number
+  total_elapsed_ms?: number
   ttft_s: number | null
   prompt_tokens: number
   gen_tokens: number
@@ -380,7 +381,13 @@ export interface BenchConfig {
   think: string
   think_suppressed: boolean
   prompt: string
+  /** Measurement mode: chat (generative), embed (input throughput) or rerank (short verdict). */
+  kind?: BenchKind
+  /** Hosted upstream: decode is an end-to-end figure that includes network RTT. */
+  is_cloud?: boolean
 }
+
+export type BenchKind = 'chat' | 'embed' | 'rerank' | 'decision'
 
 export interface BenchResult {
   config: BenchConfig
@@ -390,6 +397,7 @@ export interface BenchResult {
     decode: BenchStats
     prefill: BenchStats
     ttft: BenchStats & { mean_ms: number }
+    latency?: BenchStats & { mean_ms: number }
   }
 }
 
@@ -397,6 +405,8 @@ export interface BenchJob {
   job_id: string
   upstream: string
   model: string
+  kind?: BenchKind
+  is_cloud?: boolean
   status: BenchJobStatus
   progress: BenchProgress
   result: BenchResult | null
@@ -420,6 +430,9 @@ export interface BenchHistoryRecord {
   decode_sd: number | null
   prefill_tok_s: number | null
   ttft_ms: number | null
+  latency_ms?: number | null
+  kind?: BenchKind | null
+  is_cloud?: boolean | null
   timing_source: BenchSource | null
   prompt_tokens: number | null
   gen_tokens: number | null
@@ -430,6 +443,14 @@ export interface BenchHistory {
   upstream: string
   model: string
   records: BenchHistoryRecord[]
+}
+
+export interface ModelUnloadResult {
+  ok: boolean
+  upstream: string
+  model: string
+  real_model: string
+  message: string
 }
 
 // --------------------------------------------------------------------------- //
